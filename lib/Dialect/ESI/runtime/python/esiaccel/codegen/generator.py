@@ -1467,7 +1467,9 @@ class CppTypeEmitter:
         -- per-element get/set, where `Elem` is the (possibly itself an
         array) element type.
       * `Whole field()` / `Self &field(const Whole &)` -- whole-array
-        get/set, expressed in terms of the per-element accessors.
+        get/set, expressed in terms of the per-element accessors, or as a
+        byte copy where the C++ array holds exactly its wire bytes (see
+        `_wire_byte_layout`).
 
     The per-element get/set bodies are produced by `_emit_unpack` /
     `_emit_pack`, which recurse to the scalar leaves and place each leaf at
@@ -1493,18 +1495,89 @@ class CppTypeEmitter:
       self._emit_pack(w, raw_member, "v", elem_off, elem_type, 1)
       w.line("return *this;")
 
-    with w.block(f"{whole_cpp} {field_name}() const"):
-      w.line(f"{whole_cpp} out{{}};")
+    # Whole-array get/set. Where the C++ array holds exactly its wire bytes,
+    # copy the bytes: an explicit byte loop, which collapses to a `memcpy` at
+    # -O2. Multi-byte integers only do on little-endian hosts; elsewhere, and
+    # for every other array, go element by element.
+    layout = (self._wire_byte_layout(elem_type) if bit_offset %
+              8 == 0 else None)
+    byte_offset = bit_offset // 8
+    byte_count = array_type.bit_width // 8
+    little_only = "if constexpr (std::endian::native == std::endian::little)"
+
+    def emit_byte_copy(dst: str, src: str) -> None:
+      w.line(f"static_assert(sizeof({whole_cpp}) == {byte_count});")
+      w.line(f"for (std::size_t i = 0; i < {byte_count}; ++i)")
+      with w.indented():
+        w.line(f"{dst} = {src};")
+
+    def emit_elementwise(body: str) -> None:
       w.line(f"for (std::size_t i = 0; i < {elem_count}; ++i)")
       with w.indented():
-        w.line(f"out[i] = {field_name}(i);")
+        w.line(body)
+
+    out_bytes = "reinterpret_cast<uint8_t *>(out.data())[i]"
+    v_bytes = "reinterpret_cast<const uint8_t *>(v.data())[i]"
+    wire_bytes = f"{raw_member}[{byte_offset} + i]"
+    get_element = f"out[i] = {field_name}(i);"
+    set_element = f"{field_name}(i, v[i]);"
+
+    with w.block(f"{whole_cpp} {field_name}() const"):
+      if layout == "any":
+        w.line(f"{whole_cpp} out;")
+        emit_byte_copy(out_bytes, wire_bytes)
+      elif layout == "little":
+        w.line(f"{whole_cpp} out{{}};")
+        with w.block(little_only, tail=" else {"):
+          emit_byte_copy(out_bytes, wire_bytes)
+        with w.indented():
+          emit_elementwise(get_element)
+        w.line("}")
+      else:
+        w.line(f"{whole_cpp} out{{}};")
+        emit_elementwise(get_element)
       w.line("return out;")
 
     with w.block(f"{self_type} &{field_name}(const {whole_cpp} &v)"):
-      w.line(f"for (std::size_t i = 0; i < {elem_count}; ++i)")
-      with w.indented():
-        w.line(f"{field_name}(i, v[i]);")
+      if layout == "any":
+        emit_byte_copy(wire_bytes, v_bytes)
+      elif layout == "little":
+        with w.block(little_only, tail=" else {"):
+          emit_byte_copy(wire_bytes, v_bytes)
+        with w.indented():
+          emit_elementwise(set_element)
+        w.line("}")
+      else:
+        emit_elementwise(set_element)
       w.line("return *this;")
+
+  def _wire_byte_layout(self, elem_type: types.ESIType) -> Optional[str]:
+    """Whether a C++ array of `elem_type` holds exactly its wire bytes, so a
+    byte-aligned array of it can be copied as raw bytes.
+
+    Returns `"any"` if so on every host: 8-bit integers, and structs and
+    unions of whole bytes (whose C++ form is just their wire bytes). Returns
+    `"little"` if so only on little-endian hosts: 16-, 32- and 64-bit
+    integers, which are little-endian on the wire. Returns None otherwise,
+    e.g. for odd or sub-byte widths, whose C++ element is wider than the
+    wire's. An array of arrays has its element's layout.
+    """
+    wrapped = self._unwrap_aliases(elem_type)
+    if isinstance(wrapped, types.ArrayType):
+      return self._wire_byte_layout(wrapped.element_type)
+    if isinstance(wrapped, (types.StructType, types.UnionType)):
+      width = wrapped.bit_width
+      return "any" if width > 0 and width % 8 == 0 else None
+    if (isinstance(wrapped, (types.BitsType, types.IntType)) and
+        not self._is_value_class_type(wrapped)):
+      width = wrapped.bit_width
+      if self._cpp_type(wrapped) not in (f"uint{width}_t", f"int{width}_t"):
+        return None
+      if width == 8:
+        return "any"
+      if width in (16, 32, 64):
+        return "little"
+    return None
 
   def _emit_unpack(self, w: IndentedWriter, raw_member: str, dst: str, off: str,
                    esi_type: types.ESIType, depth: int) -> None:
@@ -2054,6 +2127,7 @@ class CppTypeEmitter:
         #include <algorithm>
         #include <any>
         #include <array>
+        #include <bit>
         #include <limits>
         #include <ranges>
         #include <stdexcept>
